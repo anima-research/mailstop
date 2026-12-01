@@ -44,10 +44,14 @@
  * Config (env): MAILMCPL_ROOT (default ~/mail), MAILMCPL_TOKEN,
  *               MAILMCPL_MAX_BODY (chars of body returned, default 20000)
  */
-import { McplConnection, method } from '@connectome/mcpl-core';
+import {
+  McplConnection, method, grantFromUpdate, emptyGrantState, featureSetSelected, deriveFeatureSets,
+  capabilityGranted, ERR_CAPABILITY_DENIED, ERR_FEATURE_SET_NOT_ENABLED,
+} from '@connectome/mcpl-core';
 import type {
   FeatureSetDeclaration, McplCapabilities, McplInitializeParams,
   McplInitializeResult, InitializeCapabilities, PushEventParams, JsonRpcId,
+  CapabilityGrantState, CapabilityPath, FeatureSetsUpdateParams, FeatureSetsUpdateResult,
 } from '@connectome/mcpl-core';
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
@@ -60,6 +64,9 @@ const CONTACTS_PATH = process.env.MAILMCPL_CONTACTS ?? join(homedir(), 'contacts
 const POLL_MS = Number(process.env.MAILMCPL_POLL_MS ?? 5000);
 const LOG_PATH = process.env.MAILMCPL_LOG ?? join(ROOT, '.mailmcpl.log');
 const FS_NAME = 'mail';
+/** Most wake lines one push carries; the rest are summarised as a count. Also bounds what is
+ *  held while pushes are off, so a long pre-policy window ends in one push of bounded size. */
+const MAX_WAKE_LINES = ((n) => (Number.isFinite(n) && n >= 0 ? Math.floor(n) : 20))(Number(process.env.MAILMCPL_MAX_WAKE_LINES ?? 20));
 
 function log(...a: unknown[]): void { console.error('[mail-mcpl]', ...a); }
 /** Durable, visible activity log — conhost may not forward a stdio child's
@@ -216,13 +223,16 @@ function findMessage(id: string): { user: string; box: 'new' | 'cur'; path: stri
 // MCPL server
 // ---------------------------------------------------------------------------
 
-const featureSets: FeatureSetDeclaration[] = [{
-  name: FS_NAME,
-  description: 'Read mail delivered to this machine (Maildir): counts, headers, message bodies. Receiving-only.',
-  uses: ['tools'],
-  rollback: false,
-  hostState: false,
-}];
+// Keyed by name (SPEC §6.1). `uses` names everything the set does: the mail
+// tools AND the arrival push, so a host that denies pushEvents sees the set as
+// degraded instead of having pushes refused one by one.
+const featureSets: Record<string, FeatureSetDeclaration> = {
+  [FS_NAME]: {
+    description: 'Read mail delivered to this machine (Maildir): counts, headers, message bodies. Receiving-only. Pushes an event when a wake-listed contact writes.',
+    uses: ['tools', 'pushEvents'],
+    rollback: false,
+  },
+};
 
 const toolDefinitions = [
   { name: 'mail_status', description: 'Mailbox overview: unread (new) and read (cur) counts per local user. No content.',
@@ -264,6 +274,32 @@ class MailServer {
   private conn: McplConnection | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private mcplEnabled = false;
+  /** Host policy from featureSets/update (SPEC §5.3, §6.7). For an MCPL host the
+   *  pre-policy state grants nothing (mcpl-core emptyGrantState; absence is denial,
+   *  §5.4): nothing is pushed and no tool runs until the host's policy Request is
+   *  answered, nor while "mail" is disabled by name or its capability is denied. */
+  private grant: CapabilityGrantState = emptyGrantState();
+
+  /** Pushes need the whole set: selected, and both `tools` and `pushEvents` granted
+   *  (a push that says "use mail_read" is no use without the tools). */
+  private pushesEnabled(): boolean {
+    return this.grant.ready && featureSetSelected(this.grant, FS_NAME)
+      && deriveFeatureSets(featureSets, this.grant.effectiveCapabilities).enabled.includes(FS_NAME);
+  }
+
+  /** Why an MCPL host may not run a tool now, or null. A plain MCP host sends no policy
+   *  and is served as before. Same order as mcpl-core's ToolsetServer: capability, then
+   *  selection. Tools stay available when only pushEvents is denied (degraded set). */
+  private toolsDenied(): { code: number; message: string; data: unknown } | null {
+    if (!this.mcplEnabled) return null;
+    if (!this.grant.ready || !capabilityGranted(this.grant.effectiveCapabilities, 'tools')) {
+      return { code: ERR_CAPABILITY_DENIED, message: 'Capability denied', data: { capability: 'tools' } };
+    }
+    if (!featureSetSelected(this.grant, FS_NAME)) {
+      return { code: ERR_FEATURE_SET_NOT_ENABLED, message: 'Feature set not enabled', data: { featureSet: FS_NAME } };
+    }
+    return null;
+  }
 
   async serve(conn: McplConnection): Promise<void> {
     this.conn = conn;
@@ -273,6 +309,7 @@ class MailServer {
       while (!conn.isClosed) {
         const msg = await conn.nextMessage();
         if (msg.type === 'request') this.handle(msg.request as ReqMsg);
+        else if (msg.notification.method === method.FEATURE_SETS_UPDATE) this.updateFeatureSets(msg.notification.params, null);
       }
     } catch (e) {
       if ((e as Error).name !== 'ConnectionClosedError') log('connection error:', e);
@@ -306,42 +343,67 @@ class MailServer {
     // Seed `announced` with whatever is already in new/ at startup, so a
     // restart does not re-wake the agent for mail it has already seen. Only
     // arrivals AFTER startup wake it.
-    for (const u of users()) for (const f of listBox(u, 'new')) this.announced.add(`${u}/${f}`);
-    fileLog(`polling started; seeded ${this.announced.size} existing message(s), interval ${POLL_MS}ms`);
-    this.pollTimer = setInterval(() => this.pushNewMail(), POLL_MS);
+    for (const u of users()) this.announced.set(u, new Set(listBox(u, 'new')));
+    fileLog(`polling started; seeded ${this.trackedCount()} existing message(s), interval ${POLL_MS}ms`);
+    this.pollTimer = setInterval(() => {
+      try { this.pushNewMail(); } catch (e) { fileLog(`poll failed: ${(e as Error).message}`); }
+    }, POLL_MS);
   }
 
-  private announced = new Set<string>();
+  /** Per user, the names in new/ at the last poll, i.e. already announced. Replaced by the
+   *  current listing each poll, so a name leaves once its message leaves new/ (read or
+   *  removed): the set is never bigger than new/ itself. Maildir names are unique, so a
+   *  dropped name does not come back and old mail is not announced again. */
+  private announced = new Map<string, Set<string>>();
+  private trackedCount(): number { let n = 0; for (const s of this.announced.values()) n += s.size; return n; }
+  /** Wake lines seen but not yet pushed (pushes off, or more than one push holds). Recorded
+   *  when the message is first seen in new/, so reading it (new -> cur) before the grant
+   *  does not lose its wake. Bounded: past MAX_WAKE_LINES only a count is kept. */
+  private held: string[] = [];
+  private heldOverflow = 0;
+  private heldSilent = 0;
 
   private pushNewMail(): void {
     const conn = this.conn;
     if (!conn || !this.mcplEnabled) return;
-    // Look at not-yet-announced messages; wake ONLY if a wake=true contact
-    // wrote. Everyone else accumulates silently (a wake costs the agent
-    // real money; the contact book is the agent's valve).
-    const wakeLines: string[] = [];
-    let silent = 0;
+    // Look at not-yet-seen messages; wake ONLY if a wake=true contact wrote.
+    // Everyone else accumulates silently (a wake costs the agent real money;
+    // the contact book is the agent's valve). Scanning continues while pushes
+    // are off: the verdict is held, not the file, so mail read in the meantime
+    // still wakes once pushes are allowed.
+    let dropped = 0;
     for (const u of users()) {
-      for (const f of listBox(u, 'new')) {
-        const key = `${u}/${f}`;
-        if (this.announced.has(key)) continue;
-        this.announced.add(key);
+      let names: string[];
+      try { names = listBox(u, 'new'); } catch { continue; } // keep the old set; retry next poll
+      const prev = this.announced.get(u) ?? new Set<string>();
+      const now = new Set(names);
+      for (const f of prev) if (!now.has(f)) dropped++;
+      this.announced.set(u, now);
+      for (const f of names) {
+        if (prev.has(f)) continue;
         try {
           const { headers } = parseMessage(readFileSync(join(ROOT, u, 'new', f)));
           const verdict = senderMayWake(headers.from ?? '');
-          if (verdict.wake) {
-            wakeLines.push(`${u}@: from ${verdict.who} (${headers.from}) — "${headers.subject ?? '(no subject)'}"`);
-          } else {
-            silent++;
-          }
-        } catch { silent++; }
+          if (!verdict.wake) { this.heldSilent++; continue; }
+          const line = `${u}@: from ${verdict.who} (${headers.from}) — "${headers.subject ?? '(no subject)'}"`;
+          if (this.held.length < MAX_WAKE_LINES) this.held.push(line); else this.heldOverflow++;
+        } catch { this.heldSilent++; }
       }
     }
-    if (wakeLines.length === 0) {
-      if (silent > 0) fileLog(`${silent} new message(s) accumulated silently (no wake-listed sender)`);
+    if (dropped > 0) fileLog(`${dropped} message(s) left new/; tracking ${this.trackedCount()} unread name(s)`);
+    if (!this.pushesEnabled()) return;
+    if (this.held.length === 0 && this.heldOverflow === 0) {
+      if (this.heldSilent > 0) fileLog(`${this.heldSilent} new message(s) accumulated silently (no wake-listed sender)`);
+      this.heldSilent = 0;
       return;
     }
-    fileLog(`waking: ${wakeLines.join('; ')}${silent > 0 ? ` (+${silent} silent)` : ''}`);
+    const wakeLines = this.held, more = this.heldOverflow, silent = this.heldSilent;
+    this.held = []; this.heldOverflow = 0; this.heldSilent = 0;
+    fileLog(`waking: ${wakeLines.join('; ')}${more > 0 ? ` (+${more} more wake-listed)` : ''}${silent > 0 ? ` (+${silent} silent)` : ''}`);
+    // With MAX_WAKE_LINES = 0 (or all lines overflowing) the push is the count alone.
+    const head = wakeLines.length > 0
+      ? wakeLines.join('; ') + (more > 0 ? ` (+${more} more from wake-listed contacts; see mail_status)` : '')
+      : `${more} new message(s) from wake-listed contacts (see mail_status)`;
     const tail = silent > 0 ? ` (+${silent} more from senders not on your wake list)` : '';
     // Push genre copied from heartbeat-mcpl's emitPush (the working neighbor;
     // first version invented its own notification shape and the host silently
@@ -351,8 +413,8 @@ class MailServer {
       featureSet: FS_NAME,
       eventId: `mail_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       timestamp: new Date().toISOString(),
-      origin: { source: 'mail', senders: wakeLines.length },
-      payload: { content: [{ type: 'text', text: `[mail] ${wakeLines.join('; ')}${tail}. Use mail_list / mail_read.` }] },
+      origin: { source: 'mail', senders: wakeLines.length + more },
+      payload: { content: [{ type: 'text', text: `[mail] ${head}${tail}. Use mail_list / mail_read.` }] },
     };
     conn.sendRequest(method.PUSH_EVENT, params)
       .then((r) => fileLog(`push delivered: ${JSON.stringify(r)}`))
@@ -369,12 +431,55 @@ class MailServer {
     try {
       switch (req.method) {
         case 'tools/list': conn.sendResponse(req.id, { tools: toolDefinitions }); break;
-        case 'tools/call': conn.sendResponse(req.id, this.call(params.name as string, (params.arguments ?? {}) as Record<string, unknown>)); break;
+        case 'tools/call': {
+          const denied = this.toolsDenied();
+          if (denied) { conn.sendError(req.id, denied.code, denied.message, denied.data); break; }
+          conn.sendResponse(req.id, this.call(params.name as string, (params.arguments ?? {}) as Record<string, unknown>));
+          break;
+        }
+        case method.FEATURE_SETS_UPDATE: this.updateFeatureSets(params, req.id); break;
         default: conn.sendError(req.id, -32601, `Method not found: ${req.method}`);
       }
     } catch (e) {
       conn.sendError(req.id, -32000, (e as Error).message);
     }
+  }
+
+  /** featureSets/update (SPEC §6.7). As a Request (id set) it is the host's full
+   *  policy and is answered with a degradation receipt — the host keeps the push
+   *  surface off until it is. As a Notification only `disabled` applies. A Request
+   *  listing a path both granted and denied is refused (-32602) and fails closed, as
+   *  mcpl-core's own server does (§5.4): the grant becomes empty (tools refused, no
+   *  pushes) until the next valid Request. */
+  private updateFeatureSets(params: unknown, id: JsonRpcId | null): void {
+    const conn = this.conn!;
+    const form = id === null ? 'notification' : 'request';
+    const r = grantFromUpdate(this.grant, (params ?? {}) as FeatureSetsUpdateParams, form);
+    this.grant = r.state;
+    if (r.malformed) {
+      fileLog(`featureSets/update refused (paths both granted and denied: ${r.conflicts.join(', ')}); failed closed, nothing granted`);
+      if (id !== null) conn.sendError(id, -32602, `featureSets/update: paths both granted and denied: ${r.conflicts.join(', ')}`);
+      return;
+    }
+    fileLog(`featureSets/update (${form}): effective=${JSON.stringify(r.state.effectiveCapabilities)} -> mail ${this.pushesEnabled() ? 'on' : 'off'} (${this.servedSummary()})`);
+    if (id === null) return;
+    conn.sendResponse(id, this.receipt());
+  }
+
+  /** What the current grant serves, in one line (receipt notes, log). */
+  private servedSummary(): string {
+    const tools = this.toolsDenied() === null ? 'served' : 'refused';
+    return `mail tools ${tools}; arrival pushes ${this.pushesEnabled() ? 'on' : 'off'}`;
+  }
+
+  /** Degradation receipt (SPEC §6.7): says what will be served and what will not, and why. */
+  private receipt(): FeatureSetsUpdateResult {
+    const missing = (deriveFeatureSets(featureSets, this.grant.effectiveCapabilities).disabled[FS_NAME]?.missingCapabilities ?? []) as CapabilityPath[];
+    const selected = featureSetSelected(this.grant, FS_NAME);
+    if (selected && missing.length === 0) return { accepted: true };
+    const why = !selected ? 'disabled by host policy' : `not granted: ${missing.join(', ')}`;
+    return { accepted: true, mode: 'degraded', notes: [this.servedSummary()],
+      unavailableFeatures: [{ featureSet: FS_NAME, missingCapabilities: missing, effect: `${this.servedSummary()} (${why})` }] };
   }
 
   private call(name: string, args: Record<string, unknown>) {
