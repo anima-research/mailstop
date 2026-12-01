@@ -119,13 +119,30 @@ node dist/index.js --stdio
 # or network (attach on demand, e.g. via mcpl-admin, so mail tools
 # don't sit in the toolset permanently):
 MAILMCPL_TOKEN=... node dist/index.js --port 7526 --bind 127.0.0.1
+# check (drives the built server over stdio as a host would):
+npm run check
 ```
 
 Env: `MAILMCPL_ROOT` (default `~/mail`), `MAILMCPL_CONTACTS` (default
 `~/contacts.toml`), `MAILMCPL_MAX_BODY` (default 20000 chars),
 `MAILMCPL_POLL_MS` (new-mail poll interval, default 5000),
 `MAILMCPL_TOKEN` (ws auth), `MAILMCPL_LOG` (activity log, default
-`<root>/.mailmcpl.log`).
+`<root>/.mailmcpl.log`), `MAILMCPL_MAX_WAKE_LINES` (most senders listed in one
+push, default 20; the rest are given as a count, so `0` sends just the count).
+
+Host policy (MCPL 0.4, `featureSets/update`). An MCPL host has granted nothing
+until it sends its policy as a `featureSets/update` request (mcpl-core v0.4.0:
+the initial policy is a Request, and absence is denial). Until then, and
+whenever `tools` is not granted, tool calls fail with `-32002`; while `mail`
+is disabled by name they fail with `-32001`. Arrival pushes need `mail`
+selected and both `tools` and `pushEvents` granted; with `pushEvents` alone
+denied the tools still work and the receipt reports `mode: "degraded"`. A
+request that lists a path both granted and denied is refused (`-32602`) and,
+as in mcpl-core, fails closed: nothing is granted until the next valid
+request. A plain MCP client (no `experimental.mcpl`
+in `initialize`) is not gated. Wake-listed mail seen while pushes are off is
+remembered, even if it is read meanwhile, and announced in one push when they
+come on.
 
 Note: `@connectome/mcpl-core` is consumed as `file:../mcpl-core-ts` — the
 ecosystem's sibling-checkout convention. Clone
@@ -160,7 +177,12 @@ Two more links in the wake chain, for the same debugging session's sake:
   shape is silently dropped by the host;
 - new mail is detected by **polling** `new/`, not `fs.watch` — `fs.watch` misses
   deliveries done via `os.replace` (rename into the watched dir) on many
-  filesystems, so mail lands but never triggers a wake.
+  filesystems, so mail lands but never triggers a wake;
+- MCPL 0.4 hosts send their policy as a `featureSets/update` **request** and
+  keep the push surface off until the server answers it. mail-mcpl answers it
+  and pushes only while `mail` is enabled and `pushEvents` is granted; mail
+  that lands before that is pushed once it is. The log records each update as
+  `featureSets/update (...) -> mail on|off`.
 
 The `~/mail/.mailmcpl.log` file is your friend: it records every poll seed,
 wake, and push verdict (`accepted:true` / the rejection reason), because a

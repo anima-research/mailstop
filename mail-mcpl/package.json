@@ -7,7 +7,8 @@
   "mail-mcpl": "dist/index.js"
  },
  "scripts": {
-  "build": "tsc"
+  "build": "tsc",
+  "check": "node test/stdio-check.mjs"
  },
  "dependencies": {
   "@connectome/mcpl-core": "file:../../mcpl-core-ts",
