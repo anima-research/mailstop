@@ -49,10 +49,21 @@ import type {
   FeatureSetDeclaration, McplCapabilities, McplInitializeParams,
   McplInitializeResult, InitializeCapabilities, PushEventParams, JsonRpcId,
 } from '@connectome/mcpl-core';
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
+import {
+  clampLimit,
+  evaluateSenderWake,
+  findMessage as findMessageInRoot,
+  isSafeContactName,
+  listBox as listBoxInRoot,
+  listUsers as listUsersInRoot,
+  parseMessage,
+  sanitizeLogLine,
+  type Contact,
+} from './mail.js';
 
 const ROOT = (process.env.MAILMCPL_ROOT ?? join(homedir(), 'mail'));
 const MAX_BODY = Number(process.env.MAILMCPL_MAX_BODY ?? 20000);
@@ -66,20 +77,14 @@ function log(...a: unknown[]): void { console.error('[mail-mcpl]', ...a); }
  *  stderr to the journal, so wake/push activity is written to a file we own.
  *  (Debugging blind was the reason the 2026-07-13 doorbell bug took two passes.) */
 function fileLog(msg: string): void {
-  try { appendFileSync(LOG_PATH, `${new Date().toISOString()} ${msg}\n`); } catch { /* never throw */ }
-  log(msg);
+  const safe = sanitizeLogLine(msg);
+  try { appendFileSync(LOG_PATH, `${new Date().toISOString()} ${safe}\n`); } catch { /* never throw */ }
+  log(safe);
 }
 
 // ---------------------------------------------------------------------------
 // Contact book (contacts.toml)
 // ---------------------------------------------------------------------------
-
-interface Contact {
-  met?: string;
-  notes?: string;
-  wake?: boolean;
-  channels?: Record<string, string>;
-}
 
 function loadContacts(): Record<string, Contact> {
   try {
@@ -97,15 +102,7 @@ function saveContacts(c: Record<string, Contact>): void {
 
 /** May this email sender wake the agent? Unknown senders never wake. */
 function senderMayWake(fromHeader: string): { wake: boolean; who?: string } {
-  const m = /<([^>]+)>/.exec(fromHeader);
-  const addr = (m ? m[1] : fromHeader).trim().toLowerCase();
-  const contacts = loadContacts();
-  for (const [name, c] of Object.entries(contacts)) {
-    if ((c.channels?.email ?? '').toLowerCase() === addr) {
-      return { wake: c.wake === true, who: name };
-    }
-  }
-  return { wake: false };
+  return evaluateSenderWake(fromHeader, loadContacts());
 }
 
 // ---------------------------------------------------------------------------
@@ -113,103 +110,15 @@ function senderMayWake(fromHeader: string): { wake: boolean; who?: string } {
 // ---------------------------------------------------------------------------
 
 function users(): string[] {
-  if (!existsSync(ROOT)) return [];
-  return readdirSync(ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && existsSync(join(ROOT, d.name, 'new')))
-    .map((d) => d.name);
+  return listUsersInRoot(ROOT);
 }
 
 function listBox(user: string, box: 'new' | 'cur'): string[] {
-  const dir = join(ROOT, user, box);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((f) => !f.startsWith('.')).sort();
-}
-
-/** Minimal RFC-2822 header parse + text-body extraction. Returns decoded
- *  headers of interest, the text/plain part (best effort), and attachment
- *  metadata. Never returns attachment content. */
-function parseMessage(raw: Buffer): {
-  headers: Record<string, string>;
-  body: string;
-  attachments: Array<{ filename: string; approxBytes: number }>;
-} {
-  const text = raw.toString('utf8');
-  const sep = text.indexOf('\r\n\r\n') >= 0 ? '\r\n\r\n' : '\n\n';
-  const headEnd = text.indexOf(sep);
-  const head = headEnd >= 0 ? text.slice(0, headEnd) : text;
-  const rest = headEnd >= 0 ? text.slice(headEnd + sep.length) : '';
-
-  const headers: Record<string, string> = {};
-  for (const line of head.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
-    const i = line.indexOf(':');
-    if (i > 0) {
-      const k = line.slice(0, i).trim().toLowerCase();
-      if (['from', 'to', 'cc', 'subject', 'date', 'message-id', 'reply-to'].includes(k)) {
-        headers[k] = decodeMimeWords(line.slice(i + 1).trim());
-      }
-    }
-  }
-
-  const attachments: Array<{ filename: string; approxBytes: number }> = [];
-  let body = rest;
-  const ctype = /content-type:\s*multipart\/[^;]+;.*?boundary="?([^";\r\n]+)"?/is.exec(head);
-  if (ctype) {
-    const boundary = '--' + ctype[1];
-    const parts = rest.split(boundary).slice(1, -1);
-    body = '';
-    for (const part of parts) {
-      const pSep = part.indexOf(sep);
-      const pHead = pSep >= 0 ? part.slice(0, pSep) : part;
-      const pBody = pSep >= 0 ? part.slice(pSep + sep.length) : '';
-      const fname = /filename="?([^";\r\n]+)"?/i.exec(pHead);
-      if (fname) {
-        attachments.push({ filename: fname[1], approxBytes: pBody.length });
-      } else if (/content-type:\s*text\/plain/i.test(pHead) || (!/content-type:/i.test(pHead) && !body)) {
-        body += decodeTransferEncoding(pBody, pHead);
-      }
-    }
-    if (!body) body = '(no text/plain part; see attachments/parts list)';
-  } else {
-    body = decodeTransferEncoding(rest, head);
-  }
-  return { headers, body: body.trim(), attachments };
-}
-
-function decodeTransferEncoding(body: string, head: string): string {
-  if (/content-transfer-encoding:\s*base64/i.test(head)) {
-    try { return Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8'); } catch { return body; }
-  }
-  if (/content-transfer-encoding:\s*quoted-printable/i.test(head)) {
-    return body
-      .replace(/=\r?\n/g, '')
-      .replace(/=([0-9A-Fa-f]{2})/g, (_, h) => {
-        try { return Buffer.from(h, 'hex').toString('latin1'); } catch { return _; }
-      });
-  }
-  return body;
-}
-
-/** Decode RFC-2047 encoded words in headers (=?utf-8?B?...?= / ?Q?...). */
-function decodeMimeWords(s: string): string {
-  return s.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_, cs, enc, data) => {
-    try {
-      const buf = /b/i.test(enc)
-        ? Buffer.from(data, 'base64')
-        : Buffer.from(data.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_m: string, h: string) => Buffer.from(h, 'hex').toString('latin1')), 'latin1');
-      return buf.toString(/utf-?8/i.test(cs) ? 'utf8' : 'latin1');
-    } catch { return _; }
-  });
+  return listBoxInRoot(ROOT, user, box);
 }
 
 function findMessage(id: string): { user: string; box: 'new' | 'cur'; path: string } | null {
-  const name = basename(id); // defuse any path components in the id
-  for (const user of users()) {
-    for (const box of ['new', 'cur'] as const) {
-      const p = join(ROOT, user, box, name);
-      if (existsSync(p)) return { user, box, path: p };
-    }
-  }
-  return null;
+  return findMessageInRoot(ROOT, id);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +297,7 @@ class MailServer {
         const user = (args.user as string) ?? all[0];
         if (!user || !all.includes(user)) return this.text(`unknown user; have: ${all.join(', ') || '(none)'}`, true);
         const boxes: Array<'new' | 'cur'> = args.box === 'cur' ? ['cur'] : args.box === 'all' ? ['new', 'cur'] : ['new'];
-        const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 100);
+        const limit = clampLimit(args.limit, 20, 1, 100);
         const rows: string[] = [];
         for (const box of boxes) {
           for (const f of listBox(user, box).reverse().slice(0, limit)) {
@@ -415,9 +324,9 @@ class MailServer {
       }
       case 'contacts_add': {
         const name = String(args.name ?? '').trim();
-        if (!name) return this.text('name is required', true);
+        if (!isSafeContactName(name)) return this.text('invalid or missing name', true);
         const c = loadContacts();
-        const entry: Contact = c[name] ?? {};
+        const entry: Contact = Object.hasOwn(c, name) ? c[name] : {};
         if (args.met !== undefined) entry.met = String(args.met);
         if (args.notes !== undefined) entry.notes = String(args.notes);
         if (args.wake !== undefined) entry.wake = args.wake === true;
@@ -426,7 +335,7 @@ class MailServer {
         if (args.channel !== undefined) {
           const v = String(args.channel);
           const k = v.includes(':') ? v.split(':')[0] : 'other';
-          entry.channels[k] = v;
+          if (isSafeContactName(k)) entry.channels[k] = v;
         }
         c[name] = entry;
         saveContacts(c);
@@ -435,7 +344,7 @@ class MailServer {
       case 'contacts_set_wake': {
         const c = loadContacts();
         const name = String(args.name ?? '');
-        if (!c[name]) return this.text(`no such contact: ${name}`, true);
+        if (!isSafeContactName(name) || !Object.hasOwn(c, name)) return this.text(`no such contact: ${name}`, true);
         c[name].wake = args.wake === true;
         saveContacts(c);
         return this.text(`${name}: wake=${c[name].wake}`);
